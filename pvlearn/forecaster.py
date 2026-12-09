@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from joblib import Memory, dump, load
-from numpy import ones_like
+from numpy import ones_like, where
 from numpy.typing import NDArray
 from pandas import DataFrame, Series
 from pydantic import ValidationError
@@ -38,6 +38,7 @@ from pvlearn.exceptions import (
 )
 from pvlearn.location import Location
 from pvlearn.metadata import ModelMetadata, ModelMetrics
+from pvlearn.night import night_mask
 from pvlearn.schema import (
     CATEGORICAL_FEATURES,
     CYCLICAL_FEATURES,
@@ -126,7 +127,9 @@ class Forecaster:
         self.training_completed.clear()
         start_time = time.time()
         try:
-            y_vector = cast(Series, data[TARGET_FEATURE])
+            y_vector = cast(Series, data[TARGET_FEATURE]).mask(
+                self._night_mask(data), 0
+            )
             train_index, test_index = self._holdout_split(data)
 
             pipeline = self._prepare_model_pipeline(data.columns.to_list())
@@ -222,8 +225,9 @@ class Forecaster:
         evaluation_pipeline = cast(Pipeline, clone(pipeline))
         evaluation_pipeline.fit(data.iloc[train_index], y_vector.iloc[train_index])
 
+        test_data = data.iloc[test_index]
         predicted = self._as_published(
-            evaluation_pipeline.predict(data.iloc[test_index])
+            evaluation_pipeline.predict(test_data), test_data
         )
         actual = y_vector.iloc[test_index].to_numpy()
 
@@ -379,8 +383,15 @@ class Forecaster:
 
         return int(round(value))
 
-    def _as_published(self, predictions: NDArray) -> NDArray:
-        return Series(predictions).apply(self.prepare_value).to_numpy()
+    def _night_mask(self, data: DataFrame) -> NDArray:
+        return night_mask(
+            cast(Series, data[TIME_FEATURE]), self.location, self.interval_minutes
+        )
+
+    def _as_published(self, predictions: NDArray, data: DataFrame) -> NDArray:
+        """Round and clamp raw predictions, and publish 0 for night intervals."""
+        published = Series(predictions).apply(self.prepare_value).to_numpy()
+        return where(self._night_mask(data), 0, published)
 
     @property
     def is_trained(self) -> bool:
@@ -399,8 +410,9 @@ class Forecaster:
             predictions = predictions[0]
 
         data_for_prediction[TARGET_FEATURE] = Series(
-            predictions, index=data_for_prediction.index
-        ).apply(self.prepare_value)
+            self._as_published(predictions, data_for_prediction),
+            index=data_for_prediction.index,
+        )
 
         return data_for_prediction
 
