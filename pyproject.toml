@@ -108,6 +108,9 @@ addopts = "-v --tb=short -n auto --dist=loadscope"
 markers = [
     "slow"
 ]
+filterwarnings = [
+    "error::pandas.errors.Pandas4Warning",
+]
 
 [tool.coverage.run]
 source = ["pvlearn"]

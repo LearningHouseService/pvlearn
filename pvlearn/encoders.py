@@ -75,7 +75,7 @@ class CyclicalEncoder(BaseEncoder):
                 self._as_series(x_vector, feature),
                 cycle,
             )
-            x_vector.drop(feature, axis=1, inplace=True)
+            x_vector = x_vector.drop(columns=feature)
 
         return self._save_feature_names_out(x_vector)
 
@@ -142,11 +142,11 @@ class TimeEncoder(BaseEncoder):
             x_vector = CyclicalEncoder.transform_cycle_columns(
                 x_vector,
                 f"{feature}_day_of_year",
-                feature_series.dt.dayofyear,
+                feature_series.dt.day_of_year,
                 self.DAYS_PER_YEAR,
             )
 
-            x_vector.drop(feature, axis=1, inplace=True)
+            x_vector = x_vector.drop(columns=feature)
 
         logger.debug("%s", x_vector.head(30))
         return self._save_feature_names_out(x_vector)
@@ -220,7 +220,7 @@ class SunEncoder(BaseEncoder):
                 ]
             ] = time_series.apply(self.daylight_info)
 
-            x_vector.drop([feature, time_key], axis=1, inplace=True)
+            x_vector = x_vector.drop(columns=[feature, time_key])
 
         return self._save_feature_names_out(x_vector)
 
