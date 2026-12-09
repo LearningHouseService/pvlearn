@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from joblib import Memory, dump, load
-from numpy import ones_like, where
+from numpy import where, zeros
 from numpy.typing import NDArray
 from pandas import DataFrame, Series
 from pydantic import ValidationError
@@ -528,29 +528,36 @@ class PFISelector(BaseEstimator, TransformerMixin):
         x_train, x_test = x_vector.iloc[:cut], x_vector.iloc[cut:]
         y_train, y_test = self._split_target(y_vector, cut)
 
-        self.estimator_ = self.estimator.fit(x_train, y_train)
+        fittable = x_train.notna().any().to_numpy()
+        fittable_columns = [col for col, ok in zip(columns, fittable) if ok]
+
+        self.estimator_ = self.estimator.fit(x_train.loc[:, fittable_columns], y_train)
         results = permutation_importance(
             self.estimator_,
-            x_test,
+            x_test.loc[:, fittable_columns],
             y_test,
             n_repeats=self.n_repeats,
             random_state=42,
             n_jobs=-1,
         )
 
-        self.feature_importances_ = cast(NDArray, results["importances_mean"])
-        self.feature_importances_std_ = cast(NDArray, results["importances_std"])
+        self.feature_importances_ = zeros(len(columns))
+        self.feature_importances_[fittable] = cast(NDArray, results["importances_mean"])
+        self.feature_importances_std_ = zeros(len(columns))
+        self.feature_importances_std_[fittable] = cast(
+            NDArray, results["importances_std"]
+        )
 
         selected = (
             self.feature_importances_ - self.n_std * self.feature_importances_std_
         ) > 0
-        selected = self._keep_cyclical_pairs_together(selected, columns)
+        selected = self._keep_cyclical_pairs_together(selected, columns) & fittable
 
         if not selected.any():
-            # Nothing helped measurably. Keeping everything is the safe read of
-            # that: it means the importance estimate is uninformative, not that
-            # the features are.
-            selected = ones_like(self.feature_importances_, dtype=bool)
+            # Nothing helped measurably. Keeping every fittable column is the
+            # safe read of that: it means the importance estimate is
+            # uninformative, not that the features are.
+            selected = fittable.copy()
 
         important_indices = cast(list[bool], selected.tolist())
         self.important_indices_ = important_indices

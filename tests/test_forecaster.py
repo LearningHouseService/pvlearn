@@ -20,6 +20,7 @@ from pandas import DataFrame, Series
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.exceptions import NotFittedError
+from sklearn.model_selection import HalvingGridSearchCV
 from sklearn.pipeline import Pipeline
 
 from pvlearn.config import ForecasterConfig
@@ -697,6 +698,75 @@ class TestForecasterNightHandling:
         assert metrics.rmse == 0
 
 
+IRRADIANCE = ("ghi", "dni", "dhi")
+
+
+def with_late_irradiance(data: DataFrame, rows_with_values: int) -> DataFrame:
+    """Irradiance columns that a weather source only started to deliver for
+    the last rows of the history."""
+    data = data.copy()
+    for column in IRRADIANCE:
+        data[column] = np.nan
+        if rows_with_values:
+            data.loc[data.index[-rows_with_values:], column] = 100.0
+    return data
+
+
+def single_candidate_search(**kwargs) -> HalvingGridSearchCV:
+    """The real search with only the first value of every parameter, so its
+    cross-validation folds still fit the pipeline on the early rows."""
+    grid = {name: values[:1] for name, values in kwargs["param_grid"].items()}
+    return HalvingGridSearchCV(**{**kwargs, "param_grid": grid})
+
+
+class TestForecasterSparseFeatures:
+    @pytest.mark.parametrize("tuning", [False, True])
+    def test_trains_when_a_feature_has_values_only_in_the_last_rows(self, tuning):
+        forecaster = Forecaster(make_location(), make_config())
+        data = with_late_irradiance(make_sun_shaped_training_data(), 3)
+
+        with patch(
+            "pvlearn.forecaster.HalvingGridSearchCV",
+            side_effect=single_candidate_search,
+        ):
+            forecaster.train(data, hyperparametertuning=tuning)
+
+        assert forecaster.is_trained
+        assert forecaster.metadata is not None
+        selected = forecaster.metadata.selected_features
+        assert selected
+        assert not {f"num__{column}" for column in IRRADIANCE} & set(selected)
+
+    def test_trains_when_a_feature_is_entirely_missing(self):
+        forecaster = Forecaster(make_location(), make_config())
+        data = with_late_irradiance(make_sun_shaped_training_data(), 0)
+
+        forecaster.train(data, hyperparametertuning=False)
+
+        assert forecaster.metadata is not None
+        assert not {f"num__{column}" for column in IRRADIANCE} & set(
+            forecaster.metadata.selected_features
+        )
+
+    async def test_a_dropped_feature_with_values_does_not_change_the_forecast(self):
+        forecaster = Forecaster(make_location(), make_config())
+        forecaster.train(
+            with_late_irradiance(make_sun_shaped_training_data(), 3),
+            hyperparametertuning=False,
+        )
+        data = make_training_data(rows=2).drop(columns="energy")
+        data["time"] = Series([NOON, NOON + timedelta(hours=1)]).astype(
+            pd.DatetimeTZDtype(unit="ns", tz=LOCAL_TZ)
+        )
+
+        with_values = await forecaster.predict(
+            data.assign(ghi=800.0, dni=600.0, dhi=150.0)
+        )
+        without_values = await forecaster.predict(with_late_irradiance(data, 0))
+
+        assert with_values["energy"].tolist() == without_values["energy"].tolist()
+
+
 class TestForecasterPersistence:
     def test_save_raises_without_a_trained_model(self, tmp_path):
         forecaster = Forecaster(make_location(), make_config())
@@ -1021,6 +1091,71 @@ class TestPFISelector:
             selector.fit(data, Series([1.0, 2.0, 3.0]))
 
         assert selector.important_features_ == ["other"]
+
+    def test_pfi_selector_never_selects_a_column_empty_in_its_fit_rows(self):
+        """The internal estimator only sees the first rows; a column without a
+        value there cannot be fitted, whatever its holdout importance."""
+        estimator = MagicMock()
+        selector = PFISelector(estimator=estimator)
+        rows = 20
+        data = DataFrame(
+            {
+                "late": [np.nan] * 18 + [1.0, 2.0],
+                "full": [float(i) for i in range(rows)],
+            }
+        )
+
+        with patch(
+            "pvlearn.forecaster.permutation_importance",
+            return_value={
+                "importances_mean": np.array([0.5]),
+                "importances_std": np.array([0.0]),
+            },
+        ) as importance:
+            selector.fit(data, Series([float(i) for i in range(rows)]))
+
+        assert estimator.fit.call_args.args[0].columns.to_list() == ["full"]
+        assert importance.call_args.args[1].columns.to_list() == ["full"]
+        assert selector.important_features_ == ["full"]
+        assert selector.feature_importances_.tolist() == [0.0, 0.5]
+
+    def test_pfi_selector_fallback_skips_columns_without_values(self):
+        selector = PFISelector(estimator=MagicMock())
+        data = DataFrame(
+            {
+                "angle_sin": [np.nan, np.nan, np.nan],
+                "angle_cos": [1.0, 2.0, 3.0],
+                "other": [4.0, 5.0, 6.0],
+            }
+        )
+
+        with patch(
+            "pvlearn.forecaster.permutation_importance",
+            return_value={
+                "importances_mean": np.array([-0.1, -0.2]),
+                "importances_std": np.array([0.0, 0.0]),
+            },
+        ):
+            selector.fit(data, Series([1.0, 2.0, 3.0]))
+
+        assert selector.important_features_ == ["angle_cos", "other"]
+
+    def test_pfi_selector_does_not_pull_in_an_empty_cyclical_partner(self):
+        selector = PFISelector(estimator=MagicMock())
+        data = DataFrame(
+            {"angle_sin": [np.nan, np.nan, np.nan], "angle_cos": [1.0, 2.0, 3.0]}
+        )
+
+        with patch(
+            "pvlearn.forecaster.permutation_importance",
+            return_value={
+                "importances_mean": np.array([0.5]),
+                "importances_std": np.array([0.0]),
+            },
+        ):
+            selector.fit(data, Series([1.0, 2.0, 3.0]))
+
+        assert selector.important_features_ == ["angle_cos"]
 
     def test_pfi_selector_holdout_leaves_both_sides_non_empty(self):
         """Frames too short for a tenth still have to split somewhere."""
