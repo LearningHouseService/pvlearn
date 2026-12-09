@@ -79,7 +79,7 @@ class TestBaselinePredictions:
         published_peak = baseline_forecast["energy_published"].max()
         raw_peak = baseline_forecast["energy_raw"].max()
 
-        assert published_peak == round(raw_peak / WH_PER_KWH, 3)
+        assert bool(published_peak == round(raw_peak / WH_PER_KWH, 3))
 
     def test_power_is_published_as_whole_watts(self, baseline_forecast: pd.DataFrame):
         published = baseline_forecast["power_published"]

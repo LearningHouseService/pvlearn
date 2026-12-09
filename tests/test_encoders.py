@@ -242,7 +242,7 @@ class TestTimeEncoder:
 
         result = encoder.transform(df)
 
-        assert result["timestamp_minute_of_day_sin"].nunique() == 3
+        assert bool(result["timestamp_minute_of_day_sin"].nunique() == 3)
 
     def test_minute_of_day_wraps_around_midnight(self):
         encoder = TimeEncoder()
