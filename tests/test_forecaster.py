@@ -9,10 +9,13 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import cast
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import pytest
+from astral import Observer
+from astral.sun import elevation, sun
 from pandas import DataFrame, Series
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -35,6 +38,7 @@ from pvlearn.location import Location
 from pvlearn.metadata import ModelMetrics
 
 LOCAL_TZ = "Europe/Berlin"
+NOON = datetime(2024, 6, 15, 12, 0, tzinfo=ZoneInfo(LOCAL_TZ))
 
 
 def make_location(latitude: float = 52.52, longitude: float = 13.405) -> Location:
@@ -549,9 +553,7 @@ class TestForecasterPredict:
         forecaster.model_pipeline = mock_pipeline
         forecaster.training_completed.set()
 
-        data = DataFrame(
-            {"time": [datetime.now(), datetime.now() + timedelta(hours=1)]}
-        )
+        data = DataFrame({"time": [NOON, NOON + timedelta(hours=1)]})
 
         result = await forecaster.predict(data)
 
@@ -565,9 +567,7 @@ class TestForecasterPredict:
         forecaster.model_pipeline = mock_pipeline
         forecaster.training_completed.set()
 
-        data = DataFrame(
-            {"time": [datetime.now(), datetime.now() + timedelta(hours=1)]}
-        )
+        data = DataFrame({"time": [NOON, NOON + timedelta(hours=1)]})
 
         result = await forecaster.predict(data)
 
@@ -580,14 +580,121 @@ class TestForecasterPredict:
         forecaster.model_pipeline = mock_pipeline
         forecaster.training_completed.set()
 
-        data = DataFrame(
-            {"time": [datetime.now(), datetime.now() + timedelta(hours=1)]},
-            index=[7, 8],
-        )
+        data = DataFrame({"time": [NOON, NOON + timedelta(hours=1)]}, index=[7, 8])
 
         result = await forecaster.predict(data)
 
         assert result["energy"].tolist() == [100, 150]
+
+
+UNDERFITTING_HYPERPARAMETERS = {
+    "model__learning_rate": 0.01,
+    "model__max_depth": 10,
+    "model__max_iter": 300,
+}
+
+
+def make_sun_shaped_training_data(days: int = 14) -> DataFrame:
+    """Hourly rows whose energy follows the sun's elevation, zero at night."""
+    location = make_location()
+    observer = Observer(latitude=location.latitude, longitude=location.longitude)
+    start = datetime(2024, 6, 1, 0, 0, tzinfo=ZoneInfo(LOCAL_TZ))
+    times = [start + timedelta(hours=hour) for hour in range(days * 24)]
+    energy = [
+        max(0.0, elevation(observer, t + timedelta(minutes=30))) * 50.0 for t in times
+    ]
+
+    data = make_training_data(rows=len(times))
+    data["time"] = Series(times).astype(pd.DatetimeTZDtype(unit="ns", tz=LOCAL_TZ))
+    data["energy"] = energy
+    return data
+
+
+def berlin_sun(day: datetime) -> dict[str, datetime]:
+    location = make_location()
+    observer = Observer(latitude=location.latitude, longitude=location.longitude)
+    return sun(observer, day.date(), tzinfo=ZoneInfo(LOCAL_TZ))
+
+
+class TestForecasterNightHandling:
+    async def test_an_underfitted_model_forecasts_zero_at_night(self):
+        forecaster = Forecaster(make_location(), make_config())
+        forecaster.hyperparameters = dict(UNDERFITTING_HYPERPARAMETERS)
+        training = make_sun_shaped_training_data()
+        forecaster.train(training, hyperparametertuning=False)
+
+        night = datetime(2024, 6, 16, 1, 0, tzinfo=ZoneInfo(LOCAL_TZ))
+        data = make_training_data(rows=2).drop(columns="energy")
+        data["time"] = Series([night, NOON]).astype(
+            pd.DatetimeTZDtype(unit="ns", tz=LOCAL_TZ)
+        )
+
+        assert forecaster.model_pipeline is not None
+        raw = forecaster.model_pipeline.predict(data)
+        result = await forecaster.predict(data)
+
+        assert raw[0] > 0
+        assert result["energy"].tolist()[0] == 0
+        assert result["energy"].tolist()[1] > 0
+
+    async def test_twilight_intervals_keep_the_models_value(self):
+        sun_times = berlin_sun(NOON)
+        forecaster = Forecaster(make_location(), make_config())
+        mock_pipeline = MagicMock()
+        mock_pipeline.predict.return_value = [100.0, 100.0, 100.0]
+        forecaster.model_pipeline = mock_pipeline
+        forecaster.training_completed.set()
+
+        data = DataFrame(
+            {
+                "time": [
+                    sun_times["sunrise"] - timedelta(minutes=40),
+                    sun_times["sunset"] - timedelta(minutes=20),
+                    sun_times["sunset"] + timedelta(minutes=60),
+                ]
+            }
+        )
+
+        result = await forecaster.predict(data)
+
+        assert result["energy"].tolist() == [100, 100, 0]
+
+    def test_night_training_rows_get_target_zero_and_are_kept(self):
+        forecaster = Forecaster(make_location(), make_config())
+        data = make_sun_shaped_training_data(days=3)
+        night = forecaster._night_mask(data)
+        data["energy"] = 500.0
+        pipeline = make_mock_pipeline()
+
+        with (
+            patch.object(forecaster, "_prepare_model_pipeline", return_value=pipeline),
+            patch.object(forecaster, "_evaluate", return_value=make_metrics()),
+        ):
+            forecaster.train(data)
+
+        fitted_data, fitted_target = pipeline.fit.call_args.args
+        assert len(fitted_data) == len(data)
+        assert len(fitted_target) == len(data)
+        assert night.any() and (~night).any()
+        assert (fitted_target.to_numpy()[night] == 0).all()
+        assert (fitted_target.to_numpy()[~night] == 500.0).all()
+        assert (fitted_data["energy"] == 500.0).all()
+
+    def test_evaluate_scores_the_published_night_values(self):
+        forecaster = Forecaster(make_location(), make_config())
+        data = make_sun_shaped_training_data(days=3)
+        night = forecaster._night_mask(data)
+        target = Series(np.where(night, 0.0, 500.0), index=data.index)
+        split = forecaster._holdout_split(data)
+        evaluation_pipeline = MagicMock()
+        evaluation_pipeline.predict.side_effect = lambda rows: np.full(len(rows), 500.0)
+
+        with patch("pvlearn.forecaster.clone", return_value=evaluation_pipeline):
+            metrics = forecaster._evaluate(data, target, split, MagicMock())
+
+        assert night[split[1]].any()
+        assert metrics.mae == 0
+        assert metrics.rmse == 0
 
 
 class TestForecasterPersistence:
