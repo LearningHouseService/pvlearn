@@ -1,9 +1,15 @@
 import json
+import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
 import pandas as pd
 import pytest
+from joblib import parallel_config
+from threadpoolctl import threadpool_limits
+
+import pvlearn.forecaster  # noqa: F401
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 REFERENCE_DATASET = FIXTURES_DIR / "reference_dataset.parquet"
@@ -51,6 +57,17 @@ def to_canonical(data: pd.DataFrame) -> pd.DataFrame:
     ]
 
     return cast(pd.DataFrame, canonical)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def single_threaded_xdist_worker() -> Iterator[None]:
+    """Run each pytest-xdist worker on a single thread for joblib and OpenMP."""
+    if "PYTEST_XDIST_WORKER" not in os.environ:
+        yield
+        return
+
+    with parallel_config(backend="sequential"), threadpool_limits(limits=1):
+        yield
 
 
 @pytest.fixture(scope="session")
