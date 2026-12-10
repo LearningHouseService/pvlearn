@@ -87,11 +87,61 @@ cannot be decided once.
 taken (decision 2). It is not taken alone, for the reason given under
 *Decision*.
 
+### Measurements
+
 `scripts/measure_sparse_features.py` simulates the provider switch on the
-reference dataset, with values only in the latest share of the training rows,
-and reports per share how many fits of a training run saw the column empty,
-whether the final model uses it, and the holdout MAE natively and with median
-imputation. Its results are not recorded here yet.
+reference dataset. It adds a `ghi` column filled from `uv_index` and leaves it
+missing in all but the latest share of the training rows. The holdout always
+carries values. *Empty fits* counts the calls to `PFISelector.fit` in which
+`ghi` had no value in the rows the selector's estimator is fitted on. Before
+this decision, each of them raised under scikit-learn 1.9.1. Without tuning, a
+training run calls `PFISelector.fit` twice, once in `_evaluate` and once for
+the final model. With tuning, the search adds 53 calls. Measured with
+scikit-learn 1.10.0. A frame without `ghi` gives a holdout MAE of 605.3 Wh
+without tuning and 609.1 Wh with it.
+
+Without tuning:
+
+| Rows with `ghi` | Empty fits | Native: selected | Native: MAE | Imputed: selected | Imputed: MAE |
+|---|---|---|---|---|---|
+| last 3 | 2 of 2 | no | 605.3 | no | 605.3 |
+| 5 % | 2 of 2 | no | 605.3 | no | 605.3 |
+| 25 % | 0 of 2 | no | 616.8 | no | 617.9 |
+| 50 % | 0 of 2 | yes | 552.7 | no | 619.7 |
+| 75 % | 0 of 2 | no | 616.8 | yes | 550.6 |
+| 90 % | 0 of 2 | no | 609.3 | yes | 569.5 |
+| 100 % | 0 of 2 | no | 605.3 | no | 605.3 |
+
+With tuning:
+
+| Rows with `ghi` | Empty fits | Native: selected | Native: MAE | Imputed: selected | Imputed: MAE |
+|---|---|---|---|---|---|
+| last 3 | 55 of 55 | no | 609.1 | no | 609.1 |
+| 5 % | 55 of 55 | no | 609.1 | no | 609.1 |
+| 25 % | 52 of 55 | no | 630.7 | no | 614.9 |
+| 50 % | 26 of 55 | yes | 564.8 | no | 631.8 |
+| 75 % | 0 of 55 | no | 616.8 | yes | 560.9 |
+| 90 % | 0 of 55 | no | 622.8 | yes | 575.7 |
+| 100 % | 0 of 55 | no | 609.1 | no | 609.1 |
+
+The whole run with tuning took 30 minutes for the 15 trainings, about two
+minutes each.
+
+**Minimum share.** A threshold that prevents every empty fit would have to lie
+between 5 % and 25 % of the rows without tuning, and between 50 % and 75 %
+with it. With values in half of the rows, 26 of the 55 fits still see the
+column empty. A threshold high enough for tuning keeps a new feature out for
+most of the training window, also from the fits that could use it.
+
+**Imputation.** Neither variant is better across the shares. Where a variant
+beats the frame without `ghi` — by 36 to 55 Wh without tuning and by 33 to
+48 Wh with it — that variant has `ghi` selected. Where it does not, the MAE
+lies up to 22.7 Wh above the frame without `ghi`, and which variant gets `ghi`
+selected changes from share to share. An unselected `ghi` reaches only the
+selector's estimator, so that difference has to come from a different
+selection of the other features. The measurement therefore says more about
+the noise of the feature selection than about how missing values are handled.
+It gives no reason to replace the booster's own handling of missing values.
 
 ## Consequences
 
