@@ -61,7 +61,7 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
     # Reading the Parquet reference fixture. The library itself takes DataFrames
     # from its caller and never touches Parquet, so this stays a test dependency.
     "pyarrow==26.0.1",
